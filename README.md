@@ -127,11 +127,11 @@ docker run -d --name redis-server -p 6379:6379 redis
 
 docker run --name discount-postgres -e POSTGRES_USER=admin -e POSTGRES_PASSWORD=Password@1 -e POSTGRES_DB=DiscountDb -p 5432:5432 -d postgres
 
-docker run -e "ACCEPT_EULA=Y" -e "SA_PASSWORD=Rahul1234567" -p 1433:1433 --name order-sqlserver -d mcr.microsoft.com/mssql/server:2022-latest
+docker run -e "ACCEPT_EULA=Y" -e "SA_PASSWORD=Sriya1234567" -p 1433:1433 --name order-sqlserver -d mcr.microsoft.com/mssql/server:2022-latest
 
 docker run -d --hostname rabbitmq-host --name rabbitmq -p 5672:5672 -p 15672:15672 -e RABBITMQ_DEFAULT_USER=guest -e RABBITMQ_DEFAULT_PASS=guest rabbitmq:3-management
 
-docker run -e "ACCEPT_EULA=Y" -e "SA_PASSWORD=Rahul1234567" -p 1434:1433 --name identitydb -d mcr.microsoft.com/mssql/server:2022-latest
+docker run -e "ACCEPT_EULA=Y" -e "SA_PASSWORD=Sriya1234567" -p 1434:1433 --name identitydb -d mcr.microsoft.com/mssql/server:2022-latest
 
 docker run -d --name elasticsearch -p 9200:9200 -e "discovery.type=single-node" -e "xpack.security.enabled=false" docker.elastic.co/elasticsearch/elasticsearch:8.13.4
 

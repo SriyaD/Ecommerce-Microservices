@@ -1,385 +1,211 @@
+# E-Commerce Microservices - Guide
+
+A speaking guide for explaining this project in an interview. It's organized the way a conversation usually goes: a short pitch first, then architecture, then the flows, then patterns, then the questions you'll likely be asked.
+
+> **Deeper per-service notes:** each service has its own interview-style README under `Services/<Name>/…_Readme.md` (Catalog, Basket, Discount, Ordering, Payment, Identity). Use this guide for the whole-system story; use those for drill-downs.
 
 ---
-Ecommerce Microservices — Complete Project Guide
 
-Architecture Overview
+## 1. The 30-second elevator pitch
 
-This is a .NET 9 microservices e-commerce application with an Angular 17+ frontend. Every service is independent, communicates over well-defined protocols, and runs in Docker. The frontend talks only to the API Gateway, never to individual services directly.
+> "It's an e-commerce backend built as **seven .NET 9 microservices** with an **Angular 20** frontend. Each service owns its own database, the frontend only ever talks to an **Ocelot API gateway**, and the services talk to each other two ways: **gRPC** for fast synchronous calls and **RabbitMQ** for asynchronous, event-driven flows. The headline flow is checkout: a user checks out, and the order is created and paid for **asynchronously** through a choreography-based saga, made reliable with the **Transactional Outbox pattern**. Everything runs in Docker, and all services log to **Elasticsearch** with a shared correlation ID so I can trace one request across the whole system in Kibana."
 
-Angular Frontend (port 4200)
-        │
+If they want one sentence: *"A polyglot, event-driven .NET microservices store with an API gateway, a saga-based checkout, and centralized logging — all containerized."*
+
+---
+
+## 2. Why microservices here (be ready for "why not a monolith?")
+
+> "I split it by **business capability** — catalog, basket, ordering, payment, identity, discounts. Each one can be developed, deployed and scaled independently, and each owns its own data. The payoff shows up in two places: the **catalog** is read-heavy and can scale on its own, and **payment** is slow and failure-prone, so running it asynchronously keeps it from blocking checkout. The cost is operational complexity — more moving parts, eventual consistency, distributed tracing — which is exactly why there's a gateway, a message bus and centralized logging."
+
+**Database-per-service / polyglot persistence** is the point to land:
+
+| Service | Store | Why that store |
+|---|---|---|
+| Catalog | MongoDB | Document-shaped, read-heavy, flexible schema |
+| Basket | Redis | Ephemeral cart, needs fast key/value read-write |
+| Discount | PostgreSQL (Dapper) | Simple relational lookup, micro-ORM is enough |
+| Ordering | SQL Server (EF Core) | System of record — needs ACID transactions |
+| Identity | SQL Server (EF Core) | ASP.NET Identity's relational schema |
+| Payment | *(none)* | Stateless event processor |
+
+> "No service reaches into another's database. If they need each other's data, they call an API or react to an event. That's what keeps them independently deployable."
+
+---
+
+## 3. Architecture — the whiteboard diagram
+
+Draw this. It's the backbone of the whole conversation.
+
+```
+                      Angular Frontend (4200)
+                                │  (only ever calls the gateway)
+                                ▼
+                     Ocelot API Gateway (8010)
+                       • routing  • JWT validation  • CORS  • correlation id
+                                │
+   ┌──────────┬──────────┬──────┴─────┬──────────┬──────────┐
+   ▼          ▼          ▼            ▼          ▼          ▼
+ Catalog    Basket    Ordering     Payment    Identity   Discount
+ (8000)     (8001)     (8003)       (8004)     (8005)   (8002, gRPC)
+   │          │ ↕gRPC     │            │          │          │
+ Mongo      Redis     SQL Server    (no DB)   SQL Server  Postgres
+                                       │
+            RabbitMQ  ◄──────────────── async event bus (MassTransit)
+                                       │
+            Elasticsearch + Kibana ◄── every service's logs (Serilog)
+```
+
+Talking points while you draw it:
+- **Gateway is the only public door.** "The browser never knows a service exists. It calls the gateway, which routes to the right downstream service and enforces auth."
+- **Two arrows, two styles.** "Solid gRPC arrow from Basket to Discount is synchronous. The RabbitMQ bus underneath is asynchronous — that's where checkout, ordering and payment live."
+- **Logging is horizontal.** "Everything flows into Elasticsearch, tagged with a correlation id."
+
+---
+
+## 4. The two communication styles (a favorite interview topic)
+
+> "I deliberately used **both** styles because they solve different problems."
+
+**Synchronous — gRPC (Basket → Discount):**
+> "When a user adds an item, Basket needs the coupon price **right now** to store the discounted price. That's a request/response need, and it happens often, so I used gRPC — a binary protocol over HTTP/2, much faster than JSON for internal calls. The `.proto` file is the contract both sides compile from."
+
+**Asynchronous — RabbitMQ + MassTransit (checkout chain):**
+> "Checkout, order creation and payment are connected by **events**, not blocking calls. The user shouldn't wait for payment to finish. Basket publishes a checkout event and returns immediately; everything after that happens in the background. MassTransit is the abstraction over RabbitMQ — it handles serialization, retries and consumer wiring."
+
+The one-liner to remember: **"gRPC when the caller needs an answer now; messaging when it doesn't."**
+
+---
+
+## 5. The star flow — checkout, end to end
+
+This is the story the whole project is built around. Know it cold.
+
+```
+1. User clicks Checkout (Angular)
+        │  POST /Basket/Checkout  (JWT attached)
         ▼
-  Ocelot API Gateway (port 8010)
-        │
-  ┌─────┼──────┬──────────┬──────────┬──────┐
-  ▼     ▼      ▼          ▼          ▼
-Catalog Basket Ordering Payment  Identity Discount
-(8000) (8001) (8003)   (8004)   (8005)
-  │     │  ↕gRPC  │          │
-MongoDB Redis Discount  SQL     SQL
-       │   Postgres  Server  Server
-       │
-   RabbitMQ ←───────────── event bus (all async flows)
-       │
-Elasticsearch + Kibana ← all service logs
+2. Gateway validates the JWT, forwards to Basket
+        ▼
+3. Basket: reads cart from Redis → maps to BasketCheckoutEvent
+          → publishes it to RabbitMQ (basketcheckout-queue)
+          → deletes the cart → returns immediately   ◄── user is done waiting here
+        ▼
+4. Ordering (BasketOrderingConsumer): 
+          → saves Order with Status = Pending (SQL Server)
+          → writes an OutboxMessage row (the OrderCreatedEvent as JSON)
+        ▼
+5. Ordering (OutboxMessageDispatcher, every 5s):
+          → reads unpublished outbox rows → publishes OrderCreatedEvent
+          → marks them processed
+        ▼
+6. Payment (OrderCreatedConsumer):
+          → simulates the charge (1s)
+          → TotalPrice > 0 ? PaymentCompletedEvent : PaymentFailedEvent
+        ▼
+7. Ordering (PaymentCompleted/FailedConsumer):
+          → sets Order.Status = Paid  (or Failed)
+```
+
+How to narrate it:
+> "The key idea is that checkout is **asynchronous and eventually consistent**. The user gets an instant response at step 3 — the order is Pending. Then the system works through it: Ordering creates the order, tells Payment via the outbox, Payment replies with success or failure, and Ordering moves the order to Paid or Failed. No service calls another directly — they react to events. That's a **choreography-based saga**."
 
 ---
-Shared Patterns Used Everywhere
 
-Before diving into individual services, t single service:
+## 6. The three patterns that make this flow work
 
-MediatR (CQRS)
+### a) CQRS with MediatR
 
-Every service uses Commands (write operattions) dispatched via MediatR. Thecontroller never contains logic — it just sends to the mediator.
+> "Controllers and consumers are thin. They build a **command** or **query** and send it through MediatR, which routes it to exactly one handler that holds the business logic. Reads and writes are separate classes. The nice side effect in Ordering is that an order created from a **REST call** and one created from a **RabbitMQ message** go through the *same* handler, validation and logging — the consumer just maps the event to the same command."
 
-Controller → _mediator.Send(command/query) → Handler → Repository → Database
+### b) Transactional Outbox (the reliability story)
 
-CorrelationId Middleware
+> "After saving an order, I need to tell Payment. The naive way is: save to the DB, then publish to RabbitMQ. But those are two systems with no shared transaction — if the publish fails after the commit, the order is stuck Pending forever; if I publish first and the DB fails, Payment charges for an order that doesn't exist. That's the **dual-write problem**.
+>
+> The outbox solves it: instead of publishing directly, I write the event as a **row in the same database** as the order. A background dispatcher polls that table every five seconds and publishes unsent rows to RabbitMQ. If the broker is down, the row just waits. The event can be **delayed but never lost** — at-least-once delivery."
 
-Every service has a CorrelationIdMiddleware. On every request, it either reads an x-correlation-id header (if one
-was already attached by the gateway) or gpropagates through logs so you can traceone user action across all services.
+Honest follow-up to volunteer (shows maturity):
+> "In the current code the order and the outbox row are two separate `SaveChanges` calls, so they're not strictly atomic yet — the clean fix is one transaction or a Unit of Work. And because delivery is at-least-once, consumers should be **idempotent**."
 
-Serilog + Elasticsearch
+### c) Saga — choreography, not orchestration
 
-The Common.Logging shared project configures Serilog for every service. Logs go to the console and also to
-Elasticsearch (ecommerce-Logs-{date} inden Kibana at port 5601.
+> "The order lifecycle — Pending → Paid or Failed — spans Ordering and Payment. There's **no central orchestrator**; each service reacts to the previous event and emits the next. That's **choreography**. Setting an order to Failed is the saga's **compensating action** — you can't roll back a distributed transaction, so you record the failure and let the business react."
 
----
-Service 1 — Catalog Service
-
-Port: 8000 | Database: MongoDB (port 27017)
-
-What it does
-
-Manages the product catalog — products, brands, and types. This is a pure read-heavy service with full CRUD
-support.
-
-Data Model
-
-Product
-  ├── Id (MongoDB ObjectId, stored as string)
-  ├── Name, Summary, Description, ImageFi
-  ├── Price (Decimal128)
-  ├── Brand  ← embedded ProductBrand docu
-  ├── Type   ← embedded ProductType document
-  └── CreatedDate
-Brands and Types are stored as their own collections, but they are also embedded inside the Product document
-(MongoDB denormalization — no joins neede
-
-How Data is Seeded
-
-On startup, DatabaseSeeder.SeedAsync() ruion is empty. If empty, it reads JSON files from Data/SeedData/:
-
-brands.json  → deserialize → InsertMany into Brands collection
-types.json   → deserialize → InsertMany i
-products.json→ deserialize → InsertMany into Products collection
-              (Id set to null so MongoDB
-
-Seeding order matters: brands and types mcts embed their IDs. This is the MongoDBequivalent of EF Core's HasData().
-
-API Endpoints
-
-All routes are prefixed /api/v1/Catalog:
-
-┌────────┬─────────────────────┬────────────────────────────────────────────────────────────┐
-│ Method │        Route        │                               │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ GET    │ /GetAllProducts     │ Paginatee/sort/search filters │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ GET    │ /{id}               │ Single p                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ GET    │ /productName/{name} │ Search b                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ GET    │ /GetAllBrands       │ List all                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ GET    │ /GetAllTypes        │ List all                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ GET    │ /brand/{brand}      │ Products                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ POST   │ /                   │ Create p                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ PUT    │ /{id}               │ Update p                      │
-├────────┼─────────────────────┼────────────────────────────────────────────────────────────┤
-│ DELETE │ /{id}               │ Delete p                      │
-└────────┴─────────────────────┴────────────────────────────────────────────────────────────┘
-
-Key Packages
-
-- MongoDB.Driver — database access
-- MediatR — CQRS dispatcher
-- Serilog + Elasticsearch sink — centralized logging
+If asked *orchestration vs choreography*: "Orchestration has one coordinator telling each step what to do — easier to see the whole flow, but a central point of coupling. Choreography is loosely coupled and simpler to start with, but the logic is spread across services, which is why correlation IDs and good logging matter so much here."
 
 ---
-Service 2 — Discount Service
 
-Port: 8002 | Database: PostgreSQL (port 5ST)
+## 7. Supporting patterns (quick hits)
 
-What it does
-
-Stores coupon/discount records. It is notectly — it is only called internally by the Basket service via gRPC when a user adds an item to the cart.
-
-Why gRPC?
-
-gRPC is a binary protocol — much faster than HTTP/JSON for internal service-to-service calls. Basket calls
-Discount hundreds of times (once per cartformance matters. The .proto file definesthe contract; both sides compile from it.
-
-Data Model
-
-Coupon table (PostgreSQL)
-  ├── Id (SERIAL PRIMARY KEY)
-  ├── ProductName VARCHAR(500)
-  ├── Description TEXT
-  └── Amount INT
-
-How Data is Seeded
-
-No EF Core migrations — it uses raw Dapper/Npgsql. On startup, DbExtension.MigrateDatabase() runs:
-1. Drops the Coupon table if it exists
-2. Recreates it
-3. Inserts two hardcoded seed rows:
-  - Adidas Quick Force Indoor Badminton Shoes → ₹500 off
-  - Yonex VCORE Pro 100A Tennis Racquet →
-
-It retries up to 5 times with error handle Postgres may not be ready immediately).
-
-gRPC Operations
-
-The DiscountService class extends DiscounrviceBase:
-
-┌─────────────────────────────┬──────────
-│         gRPC Method         │          What it does          │
-├─────────────────────────────┼──────────
-│ GetDiscount(productName)    │ Returns coupon for a product   │
-├─────────────────────────────┼──────────
-│ CreateDiscount(coupon)      │ Creates a new coupon           │
-├─────────────────────────────┼──────────
-│ UpdateDiscount(coupon)      │ Updates a coupon               │
-├─────────────────────────────┼──────────
-│ DeleteDiscount(productName) │ Deletes coupon by product name │
-└─────────────────────────────┴──────────
-                                                                                                                ---
-Service 3 — Basket Service                                                                                      
-Port: 8001 | Cache: Redis (port 6379) | Communicates with: Discount (gRPC) + RabbitMQ                           
-What it does                                                                                                    
-Manages shopping carts per user. Uses Redis as the storage (not a relational DB) because cart data is ephemeral and needs fast read/write. Each cart is se → JSON of ShoppingCart.
-
-Data Model
-
-ShoppingCart
-  ├── UserName (Redis key)
-  └── Items: List<ShoppingCartItem>
-       ├── ProductId, ProductName
-       ├── Price (after discount applied)
-       ├── Quantity
-       └── ImageFile
-
-Two Key Flows
-
-Flow 1: Add item to cart (with discount)
-
-When a user adds a product or updates theCommandHandler runs:
-
-POST /api/v1/Basket
-  → for each item in request:                                                                                           call DiscountGrpcService.GetDiscoun
-      item.Price -= coupon.Amount  ← discount applied here                                                          → save updated cart to Redis
-  → return updated cart                                                                                          
-The DiscountGrpcService is a thin wrapper around the generated gRPC client. It calls the Discount service over    gRPC to fetch the coupon amount. Discount time, so the price stored in Redis isalready the discounted price.                                                                                    
-Flow 2: Checkout (event publishing)                                                                              
-When the user submits checkout, the CheckoutBasketCommandHandler runs:                                           
-POST /api/v1/Basket/Checkout (requires JWT Bearer token)                                                            → fetch current basket from Redis
-  → map basket + checkout form → BasketCheckoutEvent                                                                → propagate CorrelationId from HTTP hea
-  → publish BasketCheckoutEvent to RabbitMQ (basketcheckout-queue)                                                  → delete basket from Redis
-                                                                                                                  The basket is deleted immediately after trder creation is now the Ordering service's responsibility.                                                                                                  
-API Endpoints                                                                                                    
-┌────────┬─────────────┬───────────────────────────────────────────┐                                              │ Method │    Route    │               Wh
-├────────┼─────────────┼───────────────────────────────────────────┤                                              │ GET    │ /{userName} │ Get cart by user
-├────────┼─────────────┼───────────────────────────────────────────┤                                              │ POST   │ /           │ Create or update
-├────────┼─────────────┼───────────────────────────────────────────┤                                              │ DELETE │ /{userName} │ Delete cart
-├────────┼─────────────┼───────────────────────────────────────────┤                                              │ POST   │ /Checkout   │ Trigger checkout
-└────────┴─────────────┴───────────────────────────────────────────┘                                             
----                                                                                                               Service 4 — Ordering Service
-                                                                                                                  Port: 8003 | Database: SQL Server (port 1nsumers
-                                                                                                                  This is the most complex service. It usesplements the Transactional Outbox Pattern.
-                                                                                                                  Data Model
-                                                                                                                  Orders table
-  ├── Id (int, auto-increment)                                                                                      ├── UserName, FirstName, LastName, Emai
-  ├── AddressLine, Country, State, ZipCode                                                                          ├── CardName, CardNumber, Expiration, C
-  ├── TotalPrice                                                                                                    └── Status: Pending(0) / Paid(1) / Fail
-                                                                                                                  OutboxMessages table
-  ├── Id, Type, Content (JSON), CorrelationId                                                                       ├── OccurredOn
-  └── ProcessedOn (null = not yet published)                                                                     
-How Data is Seeded                                                                                               
-EF Core migrations (InitialCreate + AddedOutBoxTable) run on startup via MigrateDatabase().                       OrderContextSeed.SeedAsync() inserts one  if the Orders table is empty.
-                                                                                                                  The Outbox Pattern — Why?
-                                                                                                                  The problem: after creating an order in Sh OrderCreatedEvent to RabbitMQ. If thepublish fails after the DB commit, you have an order but no payment triggered. If you rollback the DB after a     failed publish, you've lost the order.
-                                                                                                                  Solution — write to the DB and the messag:
-                                                                                                                  BasketCheckoutEvent received from RabbitM
-  → CheckoutOrderHandler:                                                                                               1. INSERT Order into SQL Server
-      2. INSERT OutboxMessage (JSON of OrderCreatedEvent) into SQL Server                                                  → both in same DB transaction (a
-  → return order ID                                                                                              
-Then a background service (OutboxMessageDispatcher) runs every 5 seconds:                                         Loop every 5 seconds:
-  SELECT TOP 20 FROM OutboxMessages WHERE ProcessedOn IS NULL ORDER BY OccurredOn                                   for each message:
-    deserialize Content → OrderCreatedEvent                                                                           publish to RabbitMQ (ordercreated-que
-    SET ProcessedOn = NOW                                                                                           SaveChanges
-                                                                                                                  This guarantees at-least-once delivery — ox holds the messages until it comes back.
-                                                                                                                  Three Event Consumers
-                                                                                                                  ┌──────────────────────────┬────────────────────────────┐
-│         Consumer         │         Queue          │          What it does          │                            ├──────────────────────────┼────────────────────────────┤
-│ BasketOrderingConsumer   │ basketcheckout-queue   │ Creates order + outbox message │                            ├──────────────────────────┼────────────────────────────┤
-│ PaymentCompletedConsumer │ paymentcompleted-queue │ Sets Order.Status = Paid       │                            ├──────────────────────────┼────────────────────────────┤
-│ PaymentFailedConsumer    │ paymentfailed-queue    │ Sets Order.Status = Failed     │                            └──────────────────────────┴────────────────────────────┘
-                                                                                                                  API Endpoints
-                                                                                                                  ┌────────┬─────────────┬─────────────────
-│ Method │    Route    │          What it does           │                                                        ├────────┼─────────────┼─────────────────
-│ GET    │ /{userName} │ Get all orders for a user       │                                                        ├────────┼─────────────┼─────────────────
-│ POST   │ /           │ Manually create order (testing) │                                                        ├────────┼─────────────┼─────────────────
-│ PUT    │ /           │ Update order                    │                                                        ├────────┼─────────────┼─────────────────
-│ DELETE │ /{id}       │ Delete order                    │                                                        └────────┴─────────────┴─────────────────
-                                                                                                                  ---
-Service 5 — Payment Service                                                                                      
-Port: 8004 | No database | Pattern: Consumer + Publisher                                                         
-What it does                                                                                                     
-Simulates payment processing. It has no database — it is purely a message consumer/publisher.                    
-Flow                                                                                                             
-OrderCreatedEvent arrives on ordercreated-queue                                                                     → simulate 1 second processing delay
-  → if TotalPrice > 0:                                                                                                  publish PaymentCompletedEvent (ordecompleted-queue
-  → else:                                                                                                               publish PaymentFailedEvent (orderIdymentfailed-queue
-                                                                                                                  In a real system this would call Stripe/Rif the price is positive.
-                                                                                                                  ---
-Service 6 — Identity Service                                                                                     
-Port: 8005 | Database: SQL Server (port 1434) | Auth: ASP.NET Identity + JWT                                     
-What it does                                                                                                     
-Handles user registration and login. Issues JWT tokens that the frontend stores in localStorage and sends as      Authorization: Bearer <token> on protecte
-                                                                                                                  Data Model
-                                                                                                                  Uses ASP.NET Identity's default schema (Uus custom fields:
-ApplicationUser : IdentityUser                                                                                      ├── (all standard Identity fields: Id, ...)
-  ├── FirstName                                                                                                     └── LastName
-                                                                                                                  EF Core migrations manage the schema on s
-                                                                                                                  Endpoints
-                                                                                                                  ┌────────┬────────────────────┬──────────
-│ Method │       Route        │    What it does     │                                                             ├────────┼────────────────────┼──────────
-│ POST   │ /api/auth/register │ Create user account │                                                             ├────────┼────────────────────┼──────────
-│ POST   │ /api/auth/login    │ Returns JWT token   │                                                             └────────┴────────────────────┴──────────
-                                                                                                                  JWT token contains: sub (email), name (us
-Token validity: 60 minutes                                                                                       
----                                                                                                               Service 7 — API Gateway (Ocelot)
-                                                                                                                  Port: 8010 | No database | Routes all tra
-                                                                                                                  What it does
-                                                                                                                  Single entry point for the frontend. Everto port 8010. Ocelot readsocelot.Local.json (local dev) or ocelot.Development.json (Docker) and routes each request to the appropriate      downstream service.
-                                                                                                                  Route Mapping
-                                                                                                                  ┌───────────────────────────────┬─────────────────────────────┐
-│        Frontend calls         │                     Ocelot routes to                     │                      ├───────────────────────────────┼─────────────────────────────┤
-│ GET /Catalog/GetAllProducts   │ http://catalog:8000/api/v1/Catalog/GetAllProducts        │                      ├───────────────────────────────┼─────────────────────────────┤
-│ POST /Basket                  │ http://basket:8001/api/v1/Basket                         │                      ├───────────────────────────────┼─────────────────────────────┤
-│ POST /Basket/Checkout         │ http://basket:8001/api/v1/Basket/Checkout (JWT required) │                      ├───────────────────────────────┼─────────────────────────────┤
-│ GET /Order/{userName}         │ http://ordering:8003/api/v1/Order/{userName}             │                      ├───────────────────────────────┼─────────────────────────────┤
-│ POST /identity/api/auth/login │ http://identity:8005/api/auth/login                      │                      └───────────────────────────────┴─────────────────────────────┘
-                                                                                                                  JWT Enforcement at the Gateway
-                                                                                                                  The POST /Basket/Checkout route has "AuthicationProviderKey": "Bearer"} in theOcelot config. The gateway validates the JWT using the same secret key as the Identity service before forwarding  the request. If the token is missing or ithe request never reaches the Basketservice.                                                                                                         
-CORS                                                                                                             
-Configured in appsettings.json under Cors:AllowedOrigins. The Angular dev server origin is whitelisted here.     
----                                                                                                               Event Bus — RabbitMQ
-                                                                                                                  Ports: 5672 (AMQP), 15672 (Management UI)
-                                                                                                                  All services use MassTransit as the Rabbihandles serialization, retries, dead-letter queues, and consumer registration.                                                                               
-Queues and Events                                                                                                
-┌────────────────────────┬─────────────────┬──────────────────┐                                                   │       Queue name       │  Published by
-├────────────────────────┼─────────────────┼──────────────────┤                                                   │ basketcheckout-queue   │ Basket service
-├────────────────────────┼─────────────────┼──────────────────┤                                                   │ ordercreated-queue     │ Ordering outbo
-├────────────────────────┼─────────────────┼──────────────────┤                                                   │ paymentcompleted-queue │ Payment servic
-├────────────────────────┼─────────────────┼──────────────────┤                                                   │ paymentfailed-queue    │ Payment servic
-└────────────────────────┴─────────────────┴──────────────────┘                                                  
-Full Checkout Event Flow                                                                                         
-1. User submits checkout form (Angular)                                                                              ↓
-2. POST /Basket/Checkout → API Gateway → Basket Service                                                              (JWT validated at gateway)
-   ↓                                                                                                              3. Basket publishes BasketCheckoutEvent →
-   Basket deletes cart from Redis                                                                                    ↓
-4. Ordering.BasketOrderingConsumer receives event                                                                    → Creates Order in SQL Server (Status
-   → Writes OutboxMessage (JSON of OrderCreatedEvent) to SQL Server                                                  ↓
-5. OutboxMessageDispatcher (runs every 5s)                                                                           → Reads unpublished OutboxMessages
-   → Publishes OrderCreatedEvent → ordercreated-queue                                                                → Marks messages as processed
-   ↓                                                                                                              6. Payment.OrderCreatedConsumer receives
-   → Simulates payment (1s delay)                                                                                    → TotalPrice > 0?
-       YES → publishes PaymentCompletedEvent → paymentcompleted-queue                                                    NO  → publishes PaymentFailedEvent
-   ↓                                                                                                              7a. Ordering.PaymentCompletedConsumer rec
-    → Order.Status = Paid                                                                                             → SaveChanges
-7b. Ordering.PaymentFailedConsumer receives event                                                                     → Order.Status = Failed
-    → SaveChanges                                                                                                
----                                                                                                               Docker Setup
-                                                                                                                  docker-compose.yml — What images to build
-                                                                                                                  Defines all services and their Dockerfile for data persistence.
-                                                                                                                  docker-compose.override.yml — Environment
-                                                                                                                  Injects environment variables (connection address, JWT settings) into eachcontainer. Also maps container ports to host ports.                                                              
-Port Map                                                                                                         
-┌─────────────────────────┬──────────────┬─────────────────────────────┐                                          │        Container        │  Host Port    │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ catalogdb (MongoDB)     │ 27017         │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ basketdb (Redis)        │ 6379          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ discountdb (PostgreSQL) │ 5432          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ orderdb (SQL Server)    │ 1433          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ identitydb (SQL Server) │ 1434          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ rabbitmq                │ 5672 / 15672  │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ pgadmin                 │ 5050          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ portainer               │ 9090          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ catalog                 │ 8000          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ basket                  │ 8001          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ discount                │ 8002          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ ordering                │ 8003          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ payment                 │ 8004          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ identity                │ 8005          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ ocelot.apigateway       │ 8010          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ elasticsearch           │ 9200          │
-├─────────────────────────┼──────────────┼─────────────────────────────┤                                          │ kibana                  │ 5601          │
-└─────────────────────────┴──────────────┴─────────────────────────────┘                                         
-depends_on chains                                                                                                
-- catalog waits for catalogdb                                                                                     - basket waits for basketdb + rabbitmq
-- discount waits for discountdb                                                                                   - ordering waits for orderdb + rabbitmq
-- identity waits for identitydb                                                                                   - ocelot.apigateway waits for all service
-                                                                                                                  ---
-Frontend — Angular                                                                                               
-Tech Stack                                                                                                       
-- Angular 17+ standalone components + signals                                                                     - Angular Router with lazy-loaded feature
-- Angular Material (snackbar notifications on checkout)                                                           - HttpClient for all API calls
-- All calls go to http://localhost:8010 (Ocelot gateway)                                                         
-Routing                                                                                                          
-/              → Home (landing page)                                                                              /store         → Store (product listing)
-/store/product/:id → Product Details                                                                              /store/basket  → Shopping Cart
-/store/checkout → Checkout Form        [authGuard]                                                                /store/checkout-success → Order Success [
-/store/orders  → My Orders             [authGuard]                                                                /auth/login    → Login page
-/auth/register → Register page                                                                                   
-The authGuard redirects to /auth/login if there is no JWT token in localStorage.                                 
-Key Services                                                                                                     
-ProductService — talks to Catalog via gateway                                                                     - getAllProducts(page, size, brandId, typuery params for filtering/pagination
-- getAllBrands(), getAllTypes(), getProductById(id)                                                              
-BasketService — talks to Basket via gateway                                                                       - Maintains a signal (basketSignal) for r
-- Also persists basket to localStorage as a fallback (cart survives page refresh)                                 - getBasket(userName), updateBasket(baske
-- setBasket(basket) — updates the signal + localStorage + badge count                                            
-CheckoutService — talks to Basket Checkout via gateway                                                            - Attaches Authorization: Bearer <token>
-- Posts CheckoutPayload which mirrors the BasketCheckoutEvent shape                                              
-AuthService — talks to Identity via gateway                                                                       - Stores JWT token in localStorage and in
-- isLoggedIn() — checks if token exists                                                                           - getUserName() — decodes JWT with jwt-declaim
-                                                                                                                  Store Page Features
-                                                                                                                  - Brand filter, Type filter, sort dropdow to backend query params
-- Pagination with pageSize=10                                                                                     - "Add to Cart" button: fetches current ctem exists, saves back
-                                                                                                                  Checkout Flow
-                                                                                                                  1. User fills form: name, address, card d
-2. onSubmit() calls CheckoutService.checkout(payload)                                                             3. On success: clears basket (signal + loOrder placed", navigates to/store/checkout-success with orderId in query params                                                              4. On failure: shows error snackbar
-                                                                                                                  ---
-Shared Library — EventBus.Messages                                                                               
-A separate .NET class library project referenced by Basket, Ordering, and Payment. Contains:                     
-EventBus.Messages/                                                                                                  Common/
-    EventBusConstant.cs  ← queue name constants                                                                     Events/
-    BaseIntegrationEvent.cs  ← has CorrelationId (Guid)                                                               BasketCheckoutEvent.cs   ← full check
-    OrderCreatedEvent.cs     ← order created, triggers payment                                                        PaymentCompletedEvent.cs ← orderId +
-    PaymentFailedEvent.cs    ← orderId + correlationId + reason                                                  
-Because all event classes are in one shared project, adding a new field to BasketCheckoutEvent will cause compile errors in all consumers — enforcing that
+- **API Gateway (Ocelot):** single entry point, routing, CORS, and JWT validation at the edge. Public routes (browse catalog) need no token; protected routes (checkout) do.
+- **JWT auth (stateless):** Identity signs a token with a symmetric key; the gateway and services validate it with the **same** key, issuer and audience — so no service has to call Identity to check a token. 60-minute expiry.
+- **Repository pattern:** data access behind an interface so handlers don't depend on EF Core/Mongo directly (and are easy to unit-test). Ordering uses a **generic** `RepositoryBase<T>`.
+- **Resilience (Polly):** Ordering retries DB migration at startup with exponential backoff, because SQL Server in Docker is slow to boot; EF also retries transient SQL errors at runtime.
+- **Shared event contracts:** all event classes live in one `EventBus.Messages` project referenced by every publisher/consumer, so a change to an event breaks compilation everywhere it's used — producers and consumers can't drift.
 
 ---
-Observability
 
-Correlation ID — generated at the gateway (or by any service if no header present), propagated in x-correlation-id header across HTTP callssages. You can filter Kibana byCorrelationId to see every log line across every service for one user's checkout.
+## 8. Per-service 20-second talking points
 
-Serilog — structured logging in every service. Log entries include ApplicationName, EnvironmentName, and enriched
-exception details.
+| Service | What to say |
+|---|---|
+| **Catalog** (8000, Mongo) | "Read-heavy product catalog. CQRS over MongoDB; products embed their brand and type so one read renders a product. Idempotent JSON seeder on startup." |
+| **Discount** (8002, Postgres) | "Internal-only **gRPC** coupon service. Dapper, not EF — it's a simple lookup. Called by Basket on every cart change." |
+| **Basket** (8001, Redis) | "Carts in Redis for speed. Calls Discount over gRPC to store discounted prices, and publishes the checkout event to RabbitMQ. The connector service." |
+| **Ordering** (8003, SQL Server) | "The system of record and the most complex service. EF Core, CQRS + FluentValidation, the **Outbox**, and three event consumers driving the order lifecycle." |
+| **Payment** (8004, no DB) | "Stateless event processor. Consumes OrderCreated, simulates the charge, publishes Completed/Failed. Where a real Stripe/Razorpay call would go." |
+| **Identity** (8005, SQL Server) | "ASP.NET Core Identity + JWT. Register/login, issues signed tokens the gateway trusts without calling back." |
+| **Gateway** (8010, Ocelot) | "Single public entry point: routing, JWT enforcement, CORS, correlation IDs." |
 
-Elasticsearch + Kibana — all logs flow tog sink. Index pattern:ecommerce-Logs-{YYYY.MM.dd}. Browse in Kibana at port 5601.
+---
 
-Portainer — visual Docker container manager at port 9090. See container health, logs, and resource usage without CLI.
+## 9. Cross-cutting: observability (how you prove it works)
+
+> "Because the flow is spread across services, tracing is essential. A `CorrelationIdMiddleware` assigns an ID at the gateway and it rides along in the `x-correlation-id` header **and inside every event**. All services log through Serilog to Elasticsearch, so in Kibana I can filter by one correlation ID and watch a single checkout move through Basket, Ordering, Payment and back — across process boundaries and a message queue."
+
+Supporting UIs you can mention: **RabbitMQ management** (15672) to watch queues, **Kibana** (5601) for logs, **Portainer** (9090) for container health.
+
+---
+
+## 10. Likely interview questions — and crisp answers
+
+**Q: How does a service know about another service's data?**
+> "It doesn't read its database. It either calls an API/gRPC endpoint, or it reacts to an event that carries the data it needs."
+
+**Q: What happens if RabbitMQ is down during checkout?**
+> "The user still succeeds — the order is saved as Pending and the event sits in the outbox table. When RabbitMQ recovers, the dispatcher publishes it. Nothing is lost."
+
+**Q: What if the same message is delivered twice?**
+> "Delivery is at-least-once, so duplicates are possible. The right fix is idempotent consumers — e.g. Payment tracking processed order IDs. That's a known improvement area."
+
+**Q: Why is the cart in Redis and not SQL?**
+> "Carts are short-lived and change constantly; I don't need relational integrity, I need fast key/value access. Redis fits that, and it keeps cart load off the transactional databases."
+
+**Q: How is checkout secured?**
+> "The checkout route requires a JWT. The gateway validates it before the request ever reaches Basket, using the same signing key as Identity — so auth is stateless and enforced at the edge."
+
+**Q: Where's the business transaction boundary?**
+> "Within a service it's a database transaction. Across services there is no distributed transaction — it's a saga with eventual consistency and compensation (marking the order Failed)."
+
+**Q: How would you scale this?**
+> "Catalog scales horizontally for reads. Ordering can run multiple instances as competing consumers on the queue. The things to harden first are the outbox atomicity, idempotent consumers, and locking so multiple dispatchers don't double-publish."
+
+---
+
+## 11. Honest trade-offs / "what would you improve?"
+
+Volunteering these signals seniority:
+
+1. **Outbox atomicity** — order and outbox row should commit in one transaction (Unit of Work).
+2. **Idempotent consumers** — guard against duplicate message delivery.
+3. **Correlation ID gap** — it isn't copied onto the command on the main checkout path, so the end-to-end trace can break; small fix.
+4. **PCI concern** — card number/CVV currently flow through events and are stored; a real system tokenizes at the edge and never stores the CVV.
+5. **Payment is simulated** — the hook for a real provider (Stripe/Razorpay) is there but not implemented.
+6. **Global error handling / validation to HTTP mapping** — some exceptions surface as 500s instead of 400/404.
+7. **Secrets in config** — JWT key and DB passwords are in appsettings; move to a secret store.
+
+---
+
+## 12. The 60-second version to memorize
+
+> "It's a .NET 9 microservices e-commerce app with an Angular 20 frontend. Seven services — catalog, basket, discount, ordering, payment, identity and an Ocelot gateway — each owning its own database: Mongo for catalog, Redis for the cart, Postgres for discounts, SQL Server for orders and identity. The frontend only talks to the gateway, which handles routing, CORS and JWT validation. Services communicate two ways: gRPC when Basket needs a coupon price synchronously, and RabbitMQ for the asynchronous checkout chain. That chain is the heart of it: the user checks out, Basket publishes an event and returns instantly, Ordering saves a Pending order and — using the Transactional Outbox pattern — reliably publishes an OrderCreated event, Payment processes it and replies with success or failure, and Ordering moves the order to Paid or Failed. That's a choreography-based saga with eventual consistency. Everything runs in Docker and logs to Elasticsearch with a correlation ID so I can trace one checkout across every service in Kibana. If I kept going, I'd make the outbox write fully atomic, make the consumers idempotent, stop storing card data, and plug in a real payment provider."
