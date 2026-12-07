@@ -1,10 +1,9 @@
-# Catalog Service — Explained (Interview Style)
+# Catalog Service
 
 ## 1. The one-line pitch
 
 > "The Catalog Service is the microservice that owns all **product information** in my e-commerce app: products, brands and product types. It's an **ASP.NET Core 9 Web API** backed by **MongoDB**. It uses the **CQRS pattern with MediatR** and the **Repository pattern**, runs in **Docker**, and is reached through an **Ocelot API Gateway**."
 
-If you only get 30 seconds, stop there. Everything below is detail for the follow-up questions.
 
 ---
 
